@@ -1,0 +1,93 @@
+# Search the proofs of the corpus on 20 GitHub machines at once, each
+# searching every 20th theorem with search-theorems.sh, then report.
+# Run it from the Actions tab (Run workflow) or: gh workflow run pc-xp.yml
+name: pc-xp
+
+on:
+  workflow_dispatch:
+    inputs:
+      program:
+        description: Program to run
+        default: pc-xp-parallel.rho
+      up_to:
+        description: Search the theorems before this index (upToIdx)
+        default: "182"
+      workers:
+        description: Workers per theorem (1 finds the same proofs as PeTTa)
+        default: "1"
+
+jobs:
+  build:
+    name: Build rholang-cli
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: bin/rholang-cli
+          key: rholang-cli-${{ hashFiles('run-local.sh', 'rholang-cli-threads.patch') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+          echo Nil > "$RUNNER_TEMP/nil.rho"
+          F1R3NODE_SRC="$RUNNER_TEMP/f1r3node-rust" ./run-local.sh "$RUNNER_TEMP/nil.rho"
+          mkdir -p bin && cp "$RUNNER_TEMP/f1r3node-rust/target/release/rholang-cli" bin/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rholang-cli
+          path: bin/rholang-cli
+          retention-days: 1
+
+  search:
+    name: Search, part ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rholang-cli
+          path: bin
+      - name: Search
+        env:
+          RHOLANG_CLI: ${{ github.workspace }}/bin/rholang-cli
+          PROGRAM: ${{ inputs.program }}
+          UP_TO: ${{ inputs.up_to }}
+          WORKERS: ${{ inputs.workers }}
+          SHARD: ${{ matrix.shard }}
+          OUT: results
+        run: |
+          chmod +x bin/rholang-cli
+          nproc && free -g
+          # A job may run 6 hours: stop the searches in time to keep results.
+          DEADLINE=$(( $(date +%s) + 340 * 60 )) ./search-theorems.sh "$SHARD" 20
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.shard }}
+          path: results
+          if-no-files-found: ignore
+
+  report:
+    name: Report
+    needs: search
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: ./report.sh results | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc-xp-results
+          path: results

@@ -1,0 +1,800 @@
+// Experiment to verify or rediscover proofs of the propositional calculus
+// fragment of set theory of Metamath: pc-xp.metta translated to f1r3lang.
+//
+// NEXT: automate the discovery process of reduction rules.  It is
+// especially relevant here because new lemmas are constantly added.  Thus
+// hand written reduction rules will not suffice.
+//
+// Running.  As in pc-xp.metta, the corpus is a separate program:
+// ./run-rho.sh deploys the part of propositional-calculus-reversed-arguments.rho
+// (or propositional-calculus.rho) that this program reads, then this file,
+// to a throwaway F1R3FLY node.
+//
+// Translation conventions
+//
+//   Terms           symbols are strings, expressions lists, and variables
+//                   pairs (NAME, Nil): (→ $𝜑 𝜓) is ["→", ("𝜑", Nil), "𝜓"].
+//   Functions       contracts taking their reply channel first and replying
+//                   exactly once, called as  for (@r <- f!?(args)) { ... }
+//   Sequencing      f!?(args); P  runs P once f has replied, like progn.
+//   Search          depth first, in the order of pc-xp.metta's chainers: a
+//                   proof is passed to a success continuation, which replies
+//                   whether to stop the search, as MeTTa's once does.
+//
+// Performance.  On a F1R3FLY node a step costs more the more data and code
+// it carries.  Hence the chainer neither copies clauses nor carries a
+// substitution: a clause is used in place, its variables bound in a frame
+// of its own (see Unification), the knowledge bases are stored entry by
+// entry in the tuplespace, and a clause is only unified with a goal if
+// their shapes fit.  And the search pauses every visitsPerDeploy clause
+// visits, to be resumed by another deploy: it prints "run-rho: paused" and
+// waits for @"run-rho:resume"!(Nil), which run-rho.sh deploys.
+//
+// The MeTTa helpers that Rholang provides are not translated: concat-atom,
+// when, Sized, Nat, Maybe, until, foldr, map, max-element, max-index, the
+// is-* predicates and the lambda and arrow accessors become ++, if, lists,
+// Int, recursion and pattern matching.
+
+new rb, ab, labels, noBindings, work, append, insertRule, shiftRules,
+    ruleClause, holes, typings, termDepth, termSize, replaceBodyByVariable,
+    replaceSymbolsByVariables, show, showAll, log, pause, walk, shape,
+    argHeads, headOf, unify, unifyVariable, unifyAll, occurs, occursIn, bind,
+    undo, resolve, pruneReduce, prove, bc, obc, chain, addToKbs, addToLabels,
+    processAxiom, processTheorem, processTheoremCheck, processTheoremSearch,
+    rediscoverProofs, addFoundProofs, processAssertion, processFrom, evaluate,
+    runTests, print, out(`rho:io:stdoutAck`) in {
+
+let
+  ///////////////////////////
+  // Experiment Parameters //
+  ///////////////////////////
+
+  // Process assertions up to the provided index (excluded).  The maximum
+  // value is 1526 because the full corpus contains 1526 assertions.
+  //
+  // When using proof depth as search boundary, it is set to 95 because the
+  // 95 theorem is very slow to proof.
+  //
+  // When using proof size as search boundary, it is set to 182 because the
+  // 182 theorem is very slow to proof.
+  upToIdx = 20;
+
+  ///////////////////////
+  // Search Parameters //
+  ///////////////////////
+
+  // Whether to reverse the order of arguments.  For instance
+  //
+  //   (: ax-mp (-> $𝜑 (→ $𝜑 $𝜓) $𝜓))  becomes  (: ax-mp (-> (→ $𝜑 $𝜓) $𝜑 $𝜓))
+  //
+  // This can speed up the proof search because in the reversed order, the
+  // first arguments tend to be more constrained than the latest ones, which
+  // can have the effect of pruning earlier the search.
+  reverseArguments = true;
+
+  // Re-discover proofs.  If true then the proofs are attempted to be
+  // re-discovered instead of merely being checked.
+  searchProof = true;
+
+  // For each theorem, search for all possible proofs.  Otherwise, stop at
+  // the first one.
+  searchAllProofs = false;
+
+  // Bound search by proof size instead of proof depth.
+  boundSearchByProofSize = true;
+
+  // Use proof reduction as pruning mechanism during search.
+  pruneReduct = false;
+
+  ///////////////////////
+  // Logger Parameters //
+  ///////////////////////
+
+  // Log level.  Rholang cannot write files, so the log goes to stdout.
+  logLevel = "debug";
+
+  /////////////////////
+  // Node Parameters //
+  /////////////////////
+
+  // Clause visits of the search per deploy, after which it pauses to be
+  // resumed by another deploy, to stay within the phlo limit of a deploy
+  // (3syl takes about 21000).  On F1R3FLY nodes older than 0.4.25, where the
+  // cost of a step grows with the steps made before it in the same deploy,
+  // 1000 is faster.
+  visitsPerDeploy = 20000;
+
+  logLevels = {"trace": [0, "TRACE"], "debug": [1, "DEBUG"], "info": [2, "INFO"],
+               "warn": [3, "WARN"], "error": [4, "ERROR"], "fatal": [5, "FATAL"]};
+  corpusName = {true: "propositional-calculus-reversed-arguments",
+                false: "propositional-calculus"}.get(reverseArguments);
+  measure = {true: "size", false: "depth"}.get(boundSearchByProofSize);
+  greeks = Set("𝜑", "𝜓", "𝜒", "𝜃", "𝜏", "𝜂", "𝜁", "𝜎", "𝜌", "𝜇", "𝜆", "𝜅")
+in {
+
+  ////////////
+  // Logger //
+  ////////////
+
+  // Print a line to stdout.
+  contract print(ret, @text) = { out!(text, *ret) } |
+
+  // Wait for the next deploy: print "run-rho: paused", for run-rho.sh to
+  // deploy @"run-rho:resume"!(Nil).
+  contract pause(ret) = {
+    print!?("run-rho: paused");
+    for (_ <- @"run-rho:resume") { ret!(Nil) }
+  } |
+
+  // Log a message, a list of texts and terms, if its level is at least
+  // log-level.
+  contract log(ret, @level, @message) = {
+    match [logLevels.get(level), logLevels.get(logLevel)] {
+      [[rank, name], [threshold, _]] =>
+        if (rank < threshold) ret!(Nil)
+        else for (@text <- showAll!?(message, "")) {
+          print!(*ret, "[${name}] ${text}" %% {"name": name, "text": text})
+        }
+    }
+  } |
+
+  // The MeTTa syntax of a term, such as (→ $𝜑 𝜓)
+  contract show(ret, @term) = {
+    match term {
+      String        => ret!(term)
+      (name, _)     => ret!("$${name}" %% {"name": name})
+      []            => ret!("()")
+      [_ ...rest]   => for (@inner <- showAll!?(term, " ")) { ret!("(" ++ inner ++ ")") }
+      true          => ret!("True")
+      false         => ret!("False")
+      _             => ret!("${n}" %% {"n": term})
+    }
+  } |
+
+  // The terms of a list, shown and joined by separator
+  contract showAll(ret, @terms, @separator) = {
+    match terms {
+      []          => ret!("")
+      [t]         => show!(*ret, t)
+      [t ...rest] => for (@first <- show!?(t) & @others <- showAll!?(rest, separator)) {
+                       ret!(first ++ separator ++ others)
+                     }
+    }
+  } |
+
+  ///////////////
+  // Functions //
+  ///////////////
+
+  // The depth of a term: 0 for a symbol, 1 for (R A B), etc.
+  contract termDepth(ret, @term) = {
+    match term {
+      []        => ret!(1)
+      [x ...xs] => for (@d <- termDepth!?(x) & @e <- termDepth!?(xs)) {
+                     if (d + 1 > e) ret!(d + 1) else ret!(e)
+                   }
+      _         => ret!(0)
+    }
+  } |
+
+  // The size of a term: its number of symbols and variables.
+  contract termSize(ret, @term) = {
+    match term {
+      []        => ret!(0)
+      [x ...xs] => for (@m <- termSize!?(x) & @n <- termSize!?(xs)) { ret!(m + n) }
+      _         => ret!(1)
+    }
+  } |
+
+  // A proof with its body replaced by a variable, as to be able to
+  // rediscover it: the body of a λ abstraction, else the whole proof.
+  contract replaceBodyByVariable(ret, @proof) = {
+    match proof {
+      ["λ", _, _ ...rest] => ret!(proof.slice(0, proof.length() - 1) ++ [("bdy", Nil)])
+      _                   => ret!(("bdy", Nil))
+    }
+  } |
+
+  // A term with the given symbols replaced by variables: 𝜑 becomes $𝜑.
+  // replace-symbol-by-variable and replace-greeks-by-variables in one.
+  contract replaceSymbolsByVariables(ret, @symbols, @term) = {
+    match term {
+      [x ...xs] => for (@y <- replaceSymbolsByVariables!?(symbols, x) &
+                        @ys <- replaceSymbolsByVariables!?(symbols, xs)) { ret!([y] ++ ys) }
+      _         => if (symbols.contains(term)) ret!((term, Nil)) else ret!(term)
+    }
+  } |
+
+  /////////////////////
+  // Knowledge Bases //
+  /////////////////////
+
+  // The knowledge bases are arrays in the tuplespace, so that the chainer
+  // reads one entry at a time instead of carrying them all: array a holds
+  // its length on a and its element i on @[a, i].  pc-rb and pc-ab hold
+  // clauses [SHAPE, HEAD, PREMISES], a judgement and the judgements it
+  // follows from, read in a frame of their own (see Unification), and the
+  // shape of the judgement's theorem:
+  //
+  //   ab      axioms [SHAPE, [LABEL, AXIOM], []], in order of insertion
+  //   rb      rules [SHAPE, [[LABEL, ?1, …, ?n], CONCLUSION],
+  //           [PREMISE1, …, PREMISEn]], hole ?i proving PREMISEi being the
+  //           variable (i, Nil), sorted by number of premises, as
+  //           pc-xp.metta tries them
+  //   labels  [PROOF, THEOREM, LABEL], the &labels space
+
+  // Add x at the end of array.
+  contract append(ret, array, @x) = {
+    for (@n <- array) { @[*array, n]!(x) | array!(n + 1) | ret!(Nil) }
+  } |
+
+  // Insert a rule clause into rb after the rules with as many premises or
+  // fewer, shifting the others.
+  contract insertRule(ret, @clause) = {
+    for (@n <- rb) { shiftRules!(*ret, clause, n, n) }
+  } |
+
+  contract shiftRules(ret, @clause, @i, @n) = {
+    if (i == 0) { @[*rb, 0]!(clause) | rb!(n + 1) | ret!(Nil) }
+    else for (@previous <- @[*rb, i - 1]) {
+      if (previous.nth(2).length() > clause.nth(2).length()) {
+        @[*rb, i]!(previous) | shiftRules!(*ret, clause, i - 1, n)
+      } else {
+        @[*rb, i - 1]!(previous) | @[*rb, i]!(clause) | rb!(n + 1) | ret!(Nil)
+      }
+    }
+  } |
+
+  // The clause of rule LABEL of arrow [PREMISE1, …, PREMISEn, CONCLUSION].
+  contract ruleClause(ret, @label, @arrow) = {
+    let n = arrow.length() - 1 in {
+      for (@hs <- holes!?(n) & @s <- shape!?(arrow.nth(n), *noBindings)) {
+        ret!([s, [[label] ++ hs, arrow.nth(n)], arrow.slice(0, n)])
+      }
+    }
+  } |
+
+  // The holes [?1, …, ?n]
+  contract holes(ret, @n) = {
+    if (n == 0) ret!([]) else for (@hs <- holes!?(n - 1)) { ret!(hs ++ [(n, Nil)]) }
+  } |
+
+  // The clauses of a knowledge base from the i-th on as typings
+  // (: LABEL TYPE), a rule's type being (-> PREMISE1 … PREMISEn CONCLUSION).
+  contract typings(ret, kb, @i) = {
+    for (@n <<- kb) {
+      if (i == n) ret!([])
+      else for (@[_, [proof, theorem], premises] <<- @[*kb, i]) {
+        for (@rest <- typings!?(*kb, i + 1)) {
+          match proof {
+            [label ...hs] => ret!([[":", label, ["->"] ++ premises ++ [theorem]]] ++ rest)
+            _             => ret!([[":", proof, theorem]] ++ rest)
+          }
+        }
+      }
+    }
+  } |
+
+  /////////////////
+  // Unification //
+  /////////////////
+
+  // What pc-xp.metta gets from its Prolog host, occurs check included, by
+  // structure sharing: a clause is not copied for each use, its terms are
+  // read in a frame of their own instead, a name holding the bindings of
+  // the clause's variables, {NAME: [TERM, FRAME]}.  So a variable is a
+  // NAME in a frame, bound or not, and bindings are undone on backtracking
+  // from the trail [[NAME, FRAME], …] of the unifications that made them.
+
+  // Term t of frame f, dereferenced: its value if it is a bound variable,
+  // replied with the value's frame.
+  contract walk(ret, @t, @f) = {
+    match t {
+      (x, _) => for (@bindings <<- @f) {
+                  match bindings.get(x) { [u, fu] => walk!(*ret, u, fu)  _ => ret!(t, f) }
+                }
+      _      => ret!(t, f)
+    }
+  } |
+
+  // The shape of term t in frame f, [HEAD, HEAD1, HEAD2, HEAD3]: the head of
+  // t and those of its first three arguments, "-" for none.  The head of a
+  // term is its symbol or operator, "*" for an unbound variable.  Terms
+  // unify only if their shapes fit: equal heads but for variables.
+  contract shape(ret, @t, @f) = {
+    for (@u, @fu <- walk!?(t, f)) {
+      match u {
+        (_, _)      => ret!(["*", "*", "*", "*"])
+        [h ...args] => for (@hs <- argHeads!?(args, fu, 0)) { ret!([h] ++ hs) }
+        _           => ret!([u, "-", "-", "-"])
+      }
+    }
+  } |
+
+  // The heads of the arguments from the i-th to the third.
+  contract argHeads(ret, @args, @f, @i) = {
+    if (i == 3) ret!([])
+    else if (i == args.length()) ret!(["-", "-", "-"].slice(i, 3))
+    else for (@h <- headOf!?(args.nth(i), f) & @hs <- argHeads!?(args, f, i + 1)) { ret!([h] ++ hs) }
+  } |
+
+  contract headOf(ret, @t, @f) = {
+    for (@u, _ <- walk!?(t, f)) {
+      match u { (_, _) => ret!("*")  [h ...args] => ret!(h)  _ => ret!(u) }
+    }
+  } |
+
+  // Unify a in frame fa with b in frame fb.  Replies whether they unify and
+  // the trail of the bindings made, which it does not undo.
+  contract unify(ret, @a, @fa, @b, @fb) = {
+    match [a, b] {
+      [(x, _), _] => for (@bindings <<- @fa) {
+                       match bindings.get(x) {
+                         [t, ft] => unify!(*ret, t, ft, b, fb)
+                         _       => unifyVariable!(*ret, x, fa, b, fb)
+                       }
+                     }
+      [_, (_, _)] => unify!(*ret, b, fb, a, fa)
+      [[_ ...xs], [_ ...ys]] =>
+        if (a.length() == b.length()) unifyAll!(*ret, a, fa, b, fb, 0, [])
+        else ret!(false, [])
+      _ => ret!(a == b, [])
+    }
+  } |
+
+  // Unify the unbound variable x of frame fx with t in frame ft.
+  contract unifyVariable(ret, @x, @fx, @t, @ft) = {
+    match t {
+      (y, _) => for (@bindings <<- @ft) {
+                  match bindings.get(y) {
+                    [u, fu] => unifyVariable!(*ret, x, fx, u, fu)
+                    _       => if (x == y and fx == ft) ret!(true, []) else bind!(*ret, x, fx, t, ft)
+                  }
+                }
+      _      => for (@o <- occurs!?(x, fx, t, ft)) {
+                  if (o) ret!(false, []) else bind!(*ret, x, fx, t, ft)
+                }
+    }
+  } |
+
+  // Unify the lists xs and ys, of equal lengths, from the i-th elements on.
+  contract unifyAll(ret, @xs, @fx, @ys, @fy, @i, @trail) = {
+    if (i == xs.length()) ret!(true, trail)
+    else match [xs.nth(i), ys.nth(i)] {
+      [String, String] => if (xs.nth(i) == ys.nth(i)) unifyAll!(*ret, xs, fx, ys, fy, i + 1, trail)
+                          else ret!(false, trail)
+      [a, b]           => for (@ok, @t <- unify!?(a, fx, b, fy)) {
+                            if (ok) unifyAll!(*ret, xs, fx, ys, fy, i + 1, trail ++ t)
+                            else ret!(false, trail ++ t)
+                          }
+    }
+  } |
+
+  // Whether the variable x of frame fx occurs in t in frame ft.
+  contract occurs(ret, @x, @fx, @t, @ft) = {
+    match t {
+      (y, _)     => for (@bindings <<- @ft) {
+                      match bindings.get(y) {
+                        [u, fu] => occurs!(*ret, x, fx, u, fu)
+                        _       => ret!(x == y and fx == ft)
+                      }
+                    }
+      [_ ...ts]  => occursIn!(*ret, x, fx, t, ft, 0)
+      _          => ret!(false)
+    }
+  } |
+
+  contract occursIn(ret, @x, @fx, @ts, @ft, @i) = {
+    if (i == ts.length()) ret!(false)
+    else match ts.nth(i) {
+      String => occursIn!(*ret, x, fx, ts, ft, i + 1)
+      t      => for (@o <- occurs!?(x, fx, t, ft)) {
+                  if (o) ret!(true) else occursIn!(*ret, x, fx, ts, ft, i + 1)
+                }
+    }
+  } |
+
+  // Bind the variable x of frame fx to t in frame ft.
+  contract bind(ret, @x, @fx, @t, @ft) = {
+    for (@bindings <- @fx) { @fx!(bindings.set(x, [t, ft])) | ret!(true, [[x, fx]]) }
+  } |
+
+  // Undo the bindings of a trail, but those of frame young, about to be
+  // dropped.
+  contract undo(ret, @trail, @young) = {
+    match trail {
+      [] => ret!(Nil)
+      [[x, f] ...rest] =>
+        if (f == young) undo!(*ret, rest, young)
+        else for (@bindings <- @f) { @f!(bindings.delete(x)) | undo!(*ret, rest, young) }
+    }
+  } |
+
+  // A term in frame f with its variables replaced by their values.  An
+  // unbound variable x is left as (x, f).
+  contract resolve(ret, @t, @f) = {
+    match t {
+      (x, _)    => for (@bindings <<- @f) {
+                     match bindings.get(x) { [u, fu] => resolve!(*ret, u, fu)  _ => ret!((x, f)) }
+                   }
+      [u ...us] => for (@v <- resolve!?(u, f) & @vs <- resolve!?(us, f)) { ret!([v] ++ vs) }
+      _         => ret!(t)
+    }
+  } |
+
+  ///////////////
+  // Reduction //
+  ///////////////
+
+  // Reduce by pruning: a judgement [x, a] is kept only if it is in normal
+  // form, that is if no label's proof and theorem match it, since the label
+  // should be reused instead of its proof rediscovered.  The theorem must
+  // match as well as the proof, to make sure that the label does not
+  // correspond to an overly specialized theorem, otherwise the final proof
+  // checking will fail to unify.  Replies whether to keep the judgement,
+  // read in frame f, trying the labels from the i-th on.
+  //
+  // pc-xp.metta also keeps reduce-to-label and reduce-proof, a reduction
+  // that does not prune, for documentation only; they are not translated.
+  contract pruneReduce(ret, @judgement, @f, @i) = {
+    for (@n <<- labels) {
+      if (i == n) ret!(true)
+      else for (@[proof, theorem, _] <<- @[*labels, i]) {
+        new frame in {
+          frame!({}) |
+          for (@ok, @trail <- unify!?(judgement, f, [proof, theorem], *frame)) {
+            undo!?(trail, *frame);
+            if (ok) ret!(false) else pruneReduce!(*ret, judgement, f, i + 1)
+          }
+        }
+      }
+    }
+  } |
+
+  //////////////////////
+  // Backward chainer //
+  //////////////////////
+
+  // Backward chainers with support for λ abstraction at the entry point,
+  // whose variables become hypotheses.  bc bounds the depth of the proof
+  // tree, obc the size of the proof, which has been observed to be much
+  // faster.  Otherwise they are the same resolution procedure, chain,
+  // differing in what a finished proof costs: obc counts symbols, so a proof
+  // costs 1 plus its premises, which share what is left of the bound; bc
+  // counts levels, so finished proofs cost 0 and every premise gets the
+  // depth left.
+  //
+  //   bc!?(rb, ab, cb, depth, once, query)
+  //   obc!?(rb, ab, cb, maxSize, once, query)
+  //
+  // * rb, ab: rule base and axiom base, arrays of clauses.
+  // * cb: callback, called on every result, final or intermediary, as
+  //   cb!?(judgement, frame), which keeps it by replying true or prunes it
+  //   by replying false.
+  // * once: whether to stop at the first result, as MeTTa's once.
+  // * query: [PROOF, THEOREM], either of which may contain variables.
+  //
+  // Reply: the list of the results, the query with its variables filled in,
+  // in depth-first order.
+  contract bc(ret, rb, ab, cb, @depth, @once, @query) = {
+    log!?("trace", ["Call (lambda): (bc ", depth, " ", [":"] ++ query, ")"]);
+    chain!(*ret, 0, *rb, *ab, *cb, depth, once, query)
+  } |
+
+  contract obc(ret, rb, ab, cb, @maxSize, @once, @query) = {
+    log!?("trace", ["Call (lambda): (obc ", maxSize, " ", [":"] ++ query, ")"]);
+    chain!(*ret, 1, *rb, *ab, *cb, maxSize, once, query)
+  } |
+
+  contract chain(ret, @unit, rb, ab, cb, @bound, @once, @query) = {
+    new env, hypotheses, search in {
+      // Store the hypotheses [x, a] of the λ as clauses of env, from the
+      // i-th on, and reply their number.
+      contract hypotheses(r, @lam, @arrow, @i) = {
+        if (i == lam.length() - 1) r!(i)
+        else for (@s <- shape!?(arrow.nth(i), *noBindings)) {
+          @[*env, i]!([s, [lam.nth(i), arrow.nth(i)], []]) | hypotheses!(*r, lam, arrow, i + 1)
+        }
+      } |
+
+      // Prove goal from ab, the hypotheses and rb, within budget.
+      contract search(ret, @goal, @budget, @hypothesisCount) = {
+        for (@axiomCount <<- ab & @ruleCount <<- rb) {
+          let arrays = [*ab, *env, *rb];
+              sizes = [axiomCount, hypothesisCount, ruleCount];
+              clauseCount = axiomCount + hypothesisCount + ruleCount in {
+            new solve, start, clauses, visit, tryClause, solveAll, emit, answer, frame,
+                results in {
+
+              // Prove goal [x, a] in frame f within budget, calling
+              // k!?(cost) on every proof, its bindings in force: by an
+              // axiom, a hypothesis or a rule, in this order, as the clauses
+              // of pc-xp.metta's chainers.  k replies whether to stop the
+              // search; solve replies whether it was stopped.  Counts the
+              // clauses it may visit, pausing past visitsPerDeploy.
+              contract solve(ret, @goal, @f, @budget, k) = {
+                if (budget < unit) ret!(false)
+                else for (@visits <- work) {
+                  if (visits < visitsPerDeploy) { work!(visits + clauseCount) | start!(*ret, goal, f, budget, *k) }
+                  else { work!(clauseCount) | for (_ <- pause!?()) { start!(*ret, goal, f, budget, *k) } }
+                }
+              } |
+
+              contract start(ret, @goal, @f, @budget, k) = {
+                for (@s <- shape!?(goal.nth(1), f)) { clauses!(*ret, goal, f, budget, *k, s, 0, 0) }
+              } |
+
+              // Try the clauses from the i-th of the a-th array on, the
+              // arrays being ab, the hypotheses and rb, s being the shape of
+              // the goal's theorem.
+              contract clauses(ret, @goal, @f, @budget, k, @s, @a, @i) = {
+                if (i < sizes.nth(a)) {
+                  let array = arrays.nth(a) in {
+                    for (@clause <<- @[array, i]) { visit!(*ret, goal, f, budget, *k, s, a, i, clause) }
+                  }
+                }
+                else if (a == 2) ret!(false)
+                else clauses!(*ret, goal, f, budget, *k, s, a + 1, 0)
+              } |
+
+              // A rule of n premises proves a as (label h1 … hn), so obc
+              // needs a bound above n for it, and the next rules have as
+              // many premises or more.  A clause is tried if its shape fits
+              // that of the goal.
+              contract visit(ret, @goal, @f, @budget, k, @s, @a, @i, @[c, head, premises]) = {
+                if (budget < unit * (premises.length() + 1)) ret!(false)
+                else if (Set(s.nth(0), c.nth(0), "*").size() < 3 and Set(s.nth(1), c.nth(1), "*").size() < 3 and
+                         Set(s.nth(2), c.nth(2), "*").size() < 3 and Set(s.nth(3), c.nth(3), "*").size() < 3) {
+                  tryClause!(*ret, goal, f, budget, *k, s, a, i, head, premises)
+                }
+                else clauses!(*ret, goal, f, budget, *k, s, a, i + 1)
+              } |
+
+              // Unify goal with the head of a clause, in a new frame, prove
+              // its premises and undo the bindings, then try the next clause
+              // unless the search is stopped.
+              contract tryClause(ret, @goal, @f, @budget, k, @s, @a, @i, @head, @premises) = {
+                new clauseFrame, proven, tried in {
+                  clauseFrame!({}) |
+                  contract proven(r, @cost) = { emit!(*r, goal, f, *k, cost) } |
+                  for (@stop <- tried) {
+                    if (stop) ret!(true) else clauses!(*ret, goal, f, budget, *k, s, a, i + 1)
+                  } |
+                  for (@ok, @trail <- unify!?(goal, f, head, *clauseFrame)) {
+                    if (ok) for (@stop <- solveAll!?(premises, 0, *clauseFrame, budget - 1, 0, *proven)) {
+                      undo!?(trail, *clauseFrame); tried!(stop)
+                    }
+                    else { undo!?(trail, *clauseFrame); tried!(false) }
+                  }
+                }
+              } |
+
+              // Prove the premises from the i-th on, each within what the
+              // previous ones cost, hole ?i+1 proving premise i, then call
+              // k!?(cost).
+              contract solveAll(ret, @premises, @i, @f, @budget, @cost, k) = {
+                if (i == premises.length()) k!(*ret, cost)
+                else new next in {
+                  contract next(r, @c) = { solveAll!(*r, premises, i + 1, f, budget, cost + c, *k) } |
+                  solve!(*ret, [(i + 1, Nil), premises.nth(i)], f, budget - cost, *next)
+                }
+              } |
+
+              // Pass a proof of goal through the callback, then on to k, the
+              // cost of the symbol that proves goal added.
+              contract emit(ret, @goal, @f, k, @cost) = {
+                for (@kept <- cb!?(goal, f)) { if (kept) k!(*ret, cost + unit) else ret!(false) }
+              } |
+
+              // A proof of the query: its result is the query resolved.
+              contract answer(ret, @cost) = {
+                for (@result <- resolve!?(query, *frame)) {
+                  for (@rs <- results) { results!(rs ++ [result]) | ret!(once) }
+                }
+              } |
+
+              frame!({}) | results!([]) |
+              for (_ <- solve!?(goal, *frame, budget, *answer)) {
+                for (@rs <- results) { ret!(rs) }
+              }
+            }
+          }
+        }
+      } |
+
+      match query {
+        // The λ and its variables count toward the bound.
+        [["λ" ...lam], ["->" ...arrow]] =>
+          if (lam.length() == arrow.length()) {
+            for (@n <- hypotheses!?(lam, arrow, 0)) {
+              search!(*ret, [lam.nth(n), arrow.nth(n)], bound - 1 - unit * n, n)
+            }
+          } else ret!([])
+        _ => search!(*ret, query, bound, 0)
+      }
+    }
+  } |
+
+  ////////////////
+  // Experiment //
+  ////////////////
+
+  // Run the backward chainer chosen by bound-search-by-proof-size, with the
+  // callback: called over every result, intermediary included, it is used
+  // for now as a reduction pruner.
+  contract prove(ret, @bound, @once, @query) = {
+    new callback in {
+      contract callback(r, @judgement, @frame) = {
+        if (pruneReduct) pruneReduce!(*r, judgement, frame, 0) else r!(true)
+      } |
+      if (boundSearchByProofSize) obc!(*ret, *rb, *ab, *callback, bound, once, query)
+      else bc!(*ret, *rb, *ab, *callback, bound, once, query)
+    }
+  } |
+
+  // Add an assertion to the knowledge bases, its greek letters replaced by
+  // variables: to rb if it is a rule, else to ab.
+  contract addToKbs(ret, @label, @statement) = {
+    for (@t <- replaceSymbolsByVariables!?(greeks, statement)) {
+      match t {
+        ["->" ...arrow] => for (@clause <- ruleClause!?(label, arrow)) { insertRule!(*ret, clause) }
+        _               => for (@s <- shape!?(t, *noBindings)) { append!(*ret, *ab, [s, [label, t], []]) }
+      }
+    }
+  } |
+
+  // Map a proof and theorem to their label.
+  contract addToLabels(ret, @proof, @theorem, @label) = {
+    for (@t <- replaceSymbolsByVariables!?(greeks, theorem)) {
+      append!(*ret, *labels, [proof, t, label])
+    }
+  } |
+
+  // Insert an axiom into the knowledge bases.  Like the other process
+  // contracts, replies whether to go on: true, or false for Nothing.
+  contract processAxiom(ret, @idx, @label, @axiom) = {
+    log!?("info", ["Iteration ", idx, ": add axiom ", label]);
+    addToKbs!?(label, axiom);
+    ret!(true)
+  } |
+
+  // Check the proof of a theorem and, if it holds, insert the theorem.
+  contract processTheoremCheck(ret, @idx, @bound, @label, @proof, @theorem) = {
+    log!?("info", ["Iteration ", idx, ": verify proof of ", label, " up to ", measure, " ", bound]);
+    for (@results <- prove!?(bound, true, [proof, theorem])) {
+      if (results == []) ret!(false) else { addToKbs!?(label, theorem); ret!(true) }
+    }
+  } |
+
+  // Rediscover the proofs of a theorem, all of them or only the first one,
+  // the body of its proof replaced by a variable for the chainer to fill.
+  contract rediscoverProofs(ret, @bound, @proof, @theorem) = {
+    for (@proofWithoutBody <- replaceBodyByVariable!?(proof)) {
+      prove!(*ret, bound, not searchAllProofs, [proofWithoutBody, theorem])
+    }
+  } |
+
+  // Rediscover the proofs of a theorem and, if there is any, insert the
+  // theorem, its proofs mapped to its label.
+  contract processTheoremSearch(ret, @idx, @bound, @label, @proof, @theorem) = {
+    log!?("info", ["Iteration ", idx, ": search proof of ", label, " up to ", measure, " ", bound]);
+    for (@results <- rediscoverProofs!?(bound, proof, theorem)) {
+      if (results == []) { log!?("info", ["No proof found"]); ret!(false) }
+      else { addFoundProofs!?(label, results); addToKbs!?(label, theorem); ret!(true) }
+    }
+  } |
+
+  contract addFoundProofs(ret, @label, @results) = {
+    match results {
+      []                         => ret!(Nil)
+      [[proof, theorem] ...rest] => {
+        log!?("info", ["Found proof: ", proof]);
+        addToLabels!?(proof, theorem, label);
+        addFoundProofs!(*ret, label, rest)
+      }
+    }
+  } |
+
+  // Verify or rediscover the proof of a theorem, bounded by the size or
+  // depth of its proof in the corpus.
+  contract processTheorem(ret, @idx, @label, @proof, @theorem) = {
+    new bound in {
+      if (boundSearchByProofSize) termSize!(*bound, proof) else termDepth!(*bound, proof) |
+      for (@b <- bound) {
+        if (searchProof) processTheoremSearch!(*ret, idx, b, label, proof, theorem)
+        else processTheoremCheck!(*ret, idx, b, label, proof, theorem)
+      }
+    }
+  } |
+
+  // Process the assertion of the given index: insert an axiom in the
+  // knowledge bases; verify or rediscover the proof of a theorem, then
+  // insert it as if it were an axiom.  The corpus publishes the assertion
+  // of index I on @(CORPUS, I), ("MkAxiom", LABEL, AXIOM) or
+  // ("MkTheorem", LABEL, PROOF, THEOREM), as the indexed atoms of &pc-idxd.
+  contract processAssertion(ret, @idx) = {
+    log!?("trace", ["Call: (process-assertion ", idx, ")"]);
+    for (@assertion <<- @(corpusName, idx)) {
+      match assertion {
+        ("MkAxiom", label, axiom)            => processAxiom!(*ret, idx, label, axiom)
+        ("MkTheorem", label, proof, theorem) => processTheorem!(*ret, idx, label, proof, theorem)
+      }
+    }
+  } |
+
+  // Loop over the assertions from idx until up-to-idx, or until one fails:
+  // (until equal-to-upidx-or-nothing process-assertion-m).  Replies
+  // (Just IDX) or Nothing.
+  contract processFrom(ret, @idx) = {
+    if (idx == upToIdx) ret!(["Just", idx])
+    else for (@ok <- processAssertion!?(idx)) {
+      if (ok) processFrom!(*ret, idx + 1) else ret!("Nothing")
+    }
+  } |
+
+  ///////////
+  // Tests //
+  ///////////
+
+  // Evaluate the tested expressions of pc-xp.metta.
+  contract evaluate(ret, @expression) = {
+    match expression {
+      ["term-depth", t]                    => termDepth!(*ret, t)
+      ["term-size", t]                     => termSize!(*ret, t)
+      ["replace-body-by-variable", p]      => replaceBodyByVariable!(*ret, p)
+      ["replace-symbol-by-variable", x, t] => replaceSymbolsByVariables!(*ret, Set(x), t)
+      ["replace-greeks-by-variables", t]   => replaceSymbolsByVariables!(*ret, greeks, t)
+    }
+  } |
+
+  // Run tests [EXPRESSION, EXPECTED] in order.  Like PeTTa's test, print
+  // "is VALUE, should EXPECTED. ✅" (or ❌), and stop at the first failure.
+  contract runTests(ret, @tests) = {
+    match tests {
+      [] => ret!(true)
+      [[expression, expected] ...rest] => for (@value <- evaluate!?(expression)) {
+        for (@v <- show!?(value) & @e <- show!?(expected)) {
+          print!?("is ${v}, should ${e}. ${mark}" %%
+                {"v": v, "e": e, "mark": {true: "✅", false: "❌"}.get(value == expected)});
+          if (value == expected) runTests!(*ret, rest) else ret!(false)
+        }
+      }
+    }
+  } |
+
+  ///////////////////////
+  // Process PC Corpus //
+  ///////////////////////
+
+  let tests = [
+    [["term-depth", "A"], 0],
+    [["term-depth", ["R", "A", ["S", "B", "C"]]], 2],
+    [["term-size", "A"], 1],
+    [["term-size", [["R", "A"], ("x", Nil)]], 3],
+    [["term-size", ["R", "A", ["S", "B", "C"]]], 5],
+    [["replace-body-by-variable", ["λ", "mpi.2", "mpi.1", ["mpd", "mpi.2", ["a1i", "mpi.1"]]]],
+     ["λ", "mpi.2", "mpi.1", ("bdy", Nil)]],
+    [["replace-body-by-variable", ["mpd", "ax-1", "ax-1"]], ("bdy", Nil)],
+    [["replace-symbol-by-variable", "𝜑", "𝜑"], ("𝜑", Nil)],
+    [["replace-symbol-by-variable", "𝜑", ["->", ["→", "𝜑", ["→", "𝜓", "𝜒"]], "𝜓", "𝜑", "𝜒"]],
+     ["->", ["→", ("𝜑", Nil), ["→", "𝜓", "𝜒"]], "𝜓", ("𝜑", Nil), "𝜒"]],
+    [["replace-greeks-by-variables", "𝜑"], ("𝜑", Nil)],
+    [["replace-greeks-by-variables", ["->", ["→", "𝜑", ["→", "𝜓", "𝜒"]], "𝜓", "𝜑", "𝜒"]],
+     ["->", ["→", ("𝜑", Nil), ["→", ("𝜓", Nil), ("𝜒", Nil)]], ("𝜓", Nil), ("𝜑", Nil), ("𝜒", Nil)]]
+  ] in {
+    // Loop over all assertions of the corpus, then log the content of pc-rb
+    // and pc-ab.
+    rb!(0) | ab!(0) | labels!(0) | noBindings!({}) | work!(0) |
+    for (@passed <- runTests!?(tests)) {
+      if (passed) for (@result <- processFrom!?(2)) {
+        for (@text <- show!?(result) & @rbTypings <- typings!?(*rb, 0) & @abTypings <- typings!?(*ab, 0)) {
+          print!?(text);
+          log!?("debug", ["pc-rb: ", rbTypings]);
+          log!?("debug", ["pc-ab: ", abTypings]);
+          Nil
+        }
+      }
+    }
+  }
+}
+}

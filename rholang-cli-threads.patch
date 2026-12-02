@@ -1,0 +1,19 @@
+diff --git a/rholang/src/rholang_cli.rs b/rholang/src/rholang_cli.rs
+index 4e3484b..ee7a104 100644
+--- a/rholang/src/rholang_cli.rs
++++ b/rholang/src/rholang_cli.rs
+@@ -88,9 +88,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+         .take()
+         .unwrap_or_else(|| mk_unique_temp_dir("rholangcli_data-"));
+ 
+-    let runtime = tokio::runtime::Builder::new_current_thread()
+-        .enable_all()
+-        .build()?;
++    // RHOLANG_THREADS > 1: evaluate on that many threads (patched by run-local.sh).
++    let runtime = match std::env::var("RHOLANG_THREADS").ok().and_then(|t| t.parse::<usize>().ok()) {
++        Some(n) if n > 1 => tokio::runtime::Builder::new_multi_thread().worker_threads(n).enable_all().build()?,
++        _ => tokio::runtime::Builder::new_current_thread().enable_all().build()?,
++    };
+ 
+     runtime.block_on(async move {
+         let stores = get_or_create_rspace_store(&data_dir.to_string_lossy(), conf.map_size)?;

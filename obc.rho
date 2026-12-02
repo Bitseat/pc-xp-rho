@@ -1,0 +1,227 @@
+// The size-bounded backward chainer of pc-xp.metta (obc, _obc, _obc_prod)
+// in f1r3lang.  Run with: rnode eval obc.rho
+// (eval stops after 30 s; deploy longer searches to the node instead).
+//
+// MeTTa gives obc unification and backtracking for free.  In the
+// rho-calculus they are spelled out, and the search becomes concurrency:
+//
+//   superposition    ->  parallel composition  P | Q
+//   (empty)          ->  silence: a failing branch never sends
+//   fresh variables  ->  new
+//   once / collapse  ->  a linear (<-) / persistent (<=) receive on ret
+//
+// Rules are applied by walking their premise list, so a single clause
+// covers every arity, where pc-xp.metta spells out ten.
+//
+// Terms
+//   symbol      "ax-mp"  "→"  "𝜑"
+//   expression  ["→", "𝜑", "𝜓"]       MeTTa (→ 𝜑 𝜓)
+//   variable    ("𝜑", Nil)             MeTTa $𝜑, a pair (name, frame)
+//
+// A judgement (: PROOF THEOREM) is the list [PROOF, THEOREM].  The rule and
+// axiom bases are lists of judgements [LABEL, TYPE], rule types being arrows
+// ["->", PREMISE1, ..., CONCLUSION].
+
+new obc, search, superpose, unify, notIn, resolve, rename, premises, abstraction in {
+
+  // obc!(rb, ab, cb, maxSize, query, ret)
+  //
+  //   rb, ab   rule base and axiom base
+  //   cb       callback, run on every result, intermediary included:
+  //            cb!(judgement, k) keeps it by sending on k, prunes it by not
+  //   maxSize  maximum proof size, in symbols
+  //   query    [PROOF, THEOREM], either of which may contain variables
+  //
+  // Each proof found is sent on ret as the query with its variables filled.
+  contract obc(@rb, @ab, cb, @maxSize, @query, ret) = {
+    match query {
+      // A λ at the entry point turns its variables into hypotheses; the λ
+      // and its variables count toward the proof size.
+      [["λ" ...lam], ["->" ...arr]] => new k in {
+        abstraction!(lam, arr, *k) |
+        for (@env, @goal <- k) {
+          search!(rb, ab, *cb, env, goal, maxSize - lam.length(), query, *ret)
+        }
+      }
+      _ => search!(rb, ab, *cb, [], query, maxSize, query, *ret)
+    }
+  } |
+
+  // Prove goal from rb, ab and the hypotheses env, then report the query.
+  contract search(@rb, @ab, cb, @env, @goal, @maxSize, @query, ret) = {
+    new solve, solveAll, emit, results in {
+
+      // Every proof of [x, a] of size <= budget extending substitution s,
+      // each sent on ret as (substitution, size).
+      contract solve(@[x, a], @budget, @s, ret) = {
+        if (budget > 0) {
+          new facts, axioms, rules in {
+            superpose!(env, *facts) | superpose!(ab, *axioms) | superpose!(rb, *rules) |
+
+            // A hypothesis, or a fresh copy of an axiom: a proof of size 1.
+            for (@axiom <= axioms) { new frame in { rename!(axiom, *frame, *facts) } } |
+            for (@fact <= facts) {
+              new unified in {
+                unify!([x, a], fact, s, *unified) |
+                for (@s1 <- unified) { emit!([x, a], s1, 1, *ret) }
+              }
+            } |
+
+            // A rule of n < budget premises: x = (label h1 ... hn), of size
+            // 1 plus the sizes of the proofs h1 ... hn of its premises.
+            for (@[label, ["->" ...arrow]] <= rules) {
+              if (arrow.length() <= budget) {
+                new frame, instance, clause, unified, proved in {
+                  rename!(arrow, *frame, *instance) |
+                  for (@fresh <- instance) { premises!(fresh, *clause) } |
+                  for (@holes, @goals, @c <- clause) {
+                    unify!([x, a], [[label] ++ holes, c], s, *unified) |
+                    for (@s1 <- unified) { solveAll!(goals, budget - 1, s1, 1, *proved) }
+                  } |
+                  for (@s2, @size <= proved) { emit!([x, a], s2, size, *ret) }
+                }
+              }
+            }
+          }
+        }
+      } |
+
+      // Prove goals left to right, each within what the previous ones left
+      // of the budget, adding their sizes to size.
+      contract solveAll(@goals, @budget, @s, @size, ret) = {
+        match goals {
+          [] => ret!(s, size)
+          [g ...gs] => new k in {
+            solve!(g, budget, s, *k) |
+            for (@s1, @n <= k) { solveAll!(gs, budget - n, s1, size + n, *ret) }
+          }
+        }
+      } |
+
+      // Run a result past the callback, and return it only if kept.
+      contract emit(@judgement, @s, @size, ret) = {
+        new resolved, kept in {
+          resolve!(judgement, s, *resolved) |
+          for (@j <- resolved) { cb!(j, *kept) } |
+          for (_ <- kept) { ret!(s, size) }
+        }
+      } |
+
+      solve!(goal, maxSize, {}, *results) |
+      for (@s, _ <= results) { resolve!(query, s, *ret) }
+    }
+  } |
+
+  // MeTTa's superpose: send each element of list on ch.
+  contract superpose(@list, ch) = {
+    match list {
+      [x ...xs] => { ch!(x) | superpose!(xs, *ch) }
+      _ => Nil
+    }
+  } |
+
+  // The most general unifier of a and b extending s, if there is one.
+  contract unify(@a, @b, @s, ret) = {
+    if (s.contains(a)) unify!(s.get(a), b, s, *ret)
+    else if (s.contains(b)) unify!(a, s.get(b), s, *ret)
+    else if (a == b) ret!(s)
+    else match [a, b] {
+      [(_, _), _]            => new k in { notIn!(a, b, s, *k) | for (_ <- k) { ret!(s.set(a, b)) } }
+      [_, (_, _)]            => unify!(b, a, s, *ret)
+      [[x ...xs], [y ...ys]] => new k in { unify!(x, y, s, *k) | for (@s1 <- k) { unify!(xs, ys, s1, *ret) } }
+      _                      => Nil
+    }
+  } |
+
+  // Occurs check: signals on ret iff variable v does not occur in t.
+  contract notIn(@v, @t, @s, ret) = {
+    if (s.contains(t)) notIn!(v, s.get(t), s, *ret)
+    else if (t == v) Nil
+    else match t {
+      [x ...xs] => new k in { notIn!(v, x, s, *k) | for (_ <- k) { notIn!(v, xs, s, *ret) } }
+      _         => ret!(Nil)
+    }
+  } |
+
+  // t with every bound variable replaced by its value.
+  contract resolve(@t, @s, ret) = {
+    if (s.contains(t)) resolve!(s.get(t), s, *ret)
+    else match t {
+      [x ...xs] => new k1, k2 in {
+        resolve!(x, s, *k1) | resolve!(xs, s, *k2) |
+        for (@y <- k1 & @ys <- k2) { ret!([y] ++ ys) }
+      }
+      _ => ret!(t)
+    }
+  } |
+
+  // t with its variables moved into frame: a fresh copy of a KB entry.
+  contract rename(@t, @frame, ret) = {
+    match t {
+      (name, _) => ret!((name, frame))
+      [x ...xs] => new k1, k2 in {
+        rename!(x, frame, *k1) | rename!(xs, frame, *k2) |
+        for (@y <- k1 & @ys <- k2) { ret!([y] ++ ys) }
+      }
+      _ => ret!(t)
+    }
+  } |
+
+  // [p1, ..., pn, c]  ->  fresh proof holes [h1, ..., hn],
+  //                       subgoals [[h1, p1], ..., [hn, pn]] and conclusion c
+  contract premises(@arrow, ret) = {
+    match arrow {
+      [c] => ret!([], [], c)
+      [p ...ps] => new hole, k in {
+        premises!(ps, *k) |
+        for (@holes, @goals, @c <- k) {
+          ret!([("?", *hole)] ++ holes, [[("?", *hole), p]] ++ goals, c)
+        }
+      }
+    }
+  } |
+
+  // [x1, ..., xn, y] : [a1, ..., an, b]  ->  hypotheses [[x1, a1], ..., [xn, an]]
+  //                                         and goal [y, b]
+  contract abstraction(@lam, @arr, ret) = {
+    match [lam, arr] {
+      [[y], [b]] => ret!([], [y, b])
+      [[x ...xs], [a ...ts]] => new k in {
+        abstraction!(xs, ts, *k) |
+        for (@env, @goal <- k) { ret!([[x, a]] ++ env, goal) }
+      }
+    }
+  } |
+
+  // Demo: rediscover a1i and mp2 from ax-mp, ax-1 and ax-2, as
+  // rediscover-proofs does in pc-xp.metta (reversed arguments).
+  new stdout(`rho:io:stdout`), keep, kb in {
+    // pc-xp's callback when prune-reduct is False: keep everything.
+    contract keep(@judgement, k) = { k!(judgement) } |
+
+    match [("𝜑", Nil), ("𝜓", Nil), ("𝜒", Nil)] {
+      [ph, ps, ch] => kb!(
+        [["ax-mp", ["->", ["→", ph, ps], ph, ps]]],
+        [["ax-1", ["→", ph, ["→", ps, ph]]],
+         ["ax-2", ["→", ["→", ph, ["→", ps, ch]], ["→", ["→", ph, ps], ["→", ph, ch]]]]]
+      )
+    } |
+
+    for (@rb, @ab <- kb) {
+      new a1i, mp2 in {
+        // (λ a1i.1 $bdy) : (-> 𝜑 (→ 𝜓 𝜑)), size 5
+        obc!(rb, ab, *keep, 5,
+             [["λ", "a1i.1", ("bdy", Nil)], ["->", "𝜑", ["→", "𝜓", "𝜑"]]],
+             *a1i) |
+        // (λ mp2.3 mp2.2 mp2.1 $bdy) : (-> (→ 𝜑 (→ 𝜓 𝜒)) 𝜓 𝜑 𝜒), size 9
+        obc!(rb, ab, *keep, 9,
+             [["λ", "mp2.3", "mp2.2", "mp2.1", ("bdy", Nil)],
+              ["->", ["→", "𝜑", ["→", "𝜓", "𝜒"]], "𝜓", "𝜑", "𝜒"]],
+             *mp2) |
+        // <- takes the first proof (MeTTa's once); <= would take them all.
+        for (@proof <- a1i) { stdout!(proof) } |
+        for (@proof <- mp2) { stdout!(proof) }
+      }
+    }
+  }
+}
