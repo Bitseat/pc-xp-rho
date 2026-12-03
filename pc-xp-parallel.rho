@@ -30,16 +30,22 @@
 //   Sequencing      f!?(args); P  runs P once f has replied, like progn.
 //
 // Performance.  On a F1R3FLY node every communication costs about 0.3 ms,
-// plus about 30 µs for every node of data or code it handles.  Hence the
-// search neither copies clauses nor carries substitutions: a clause is used
-// in place, its variables bound in a frame of its own (see Unification), the
-// knowledge bases are stored entry by entry in the tuplespace, rules by
-// number of premises, and a clause is only read and unified with a goal if
-// their shapes fit.  Above all, the search does not try what cannot succeed:
-// a premise is only searched within what is left of the bound once the next
-// premises are given the least a proof of them costs (see solveAll), where
-// pc-xp.metta searches each premise up to the whole bound left.  A search
-// runs in one deploy, which run-rho.sh gives enough phlo for.
+// plus a few µs for every node of data or code it handles, whole bodies of
+// contracts included, whatever branch runs.  Hence the search neither
+// copies clauses nor carries substitutions: a clause is used in place, its
+// variables bound in a frame of its own (see Unification), the knowledge
+// bases are stored entry by entry in the tuplespace, rules by number of
+// premises, and in buckets by shape, so that only the clauses whose shape
+// fits a goal are tried.  Matching a goal with a clause, which unification
+// does one symbol per communication, is done in one, by a matcher compiled
+// from the clause into Rholang patterns (see the corpus), as PeTTa compiles
+// MeTTa into Prolog: unification is left to the goals with variables that
+// the matcher cannot decide.  Above all, the search does not try what
+// cannot succeed: a premise is only searched within what is left of the
+// bound once the next premises are given the least a proof of them costs
+// (see solveAll), where pc-xp.metta searches each premise up to the whole
+// bound left.  A search runs in one deploy, which run-rho.sh gives enough
+// phlo for.
 //
 // The MeTTa helpers that Rholang provides are not translated: concat-atom,
 // when, Sized, Nat, Maybe, until, foldr, map, max-element, max-index, the
@@ -49,7 +55,7 @@
 new rb, ab, labels, index, noBindings, append, addClause, ruleArrays, clear, holes,
     typings, termDepth, termSize, replaceBodyByVariable,
     replaceSymbolsByVariables, show, showAll, log, walk, shape, headOf, unify,
-    unifyVariable, unifyAll, occurs, occursIn, bind, undo, resolve,
+    unifyVariable, unifyAll, occurs, occursIn, bind, undo, resolve, resolveGround,
     pruneReduce, prove, bc, obc, chain, addToKbs, addToLabels, processAxiom,
     processTheorem, processTheoremCheck, processTheoremSearch,
     rediscoverProofs, addFoundProofs, processAssertion, processFrom, evaluate,
@@ -242,11 +248,18 @@ in {
   } |
 
   // Add the clause of a label, of theorem shape s, at the end of a clause
-  // array, the A-th searched.
+  // array, the A-th searched, and to the bucket of its shape: the clauses of
+  // that shape, in order, the k-th as [INDEX, LABEL] on @[a, SHAPE, k], and
+  // their number on @[a, SHAPE].  The Set of the shapes of the array is on
+  // @[a, "shapes"].
   contract addClause(ret, array, @a, @label, @s, @clause) = {
-    for (@n <- array) {
+    for (@n <- array & @shapes <- @[*array, "shapes"]) {
       @[*array, n]!(s) | @[*array, n, "clause"]!(clause) | @[*index, label]!([a, n]) |
-      array!(n + 1) | ret!(Nil)
+      @[*array, "shapes"]!(shapes.add(s)) |
+      if (shapes.contains(s)) {
+        for (@m <- @[*array, s]) { @[*array, s, m]!([n, label]) | @[*array, s]!(m + 1) | array!(n + 1) | ret!(Nil) }
+      }
+      else { @[*array, s, 0]!([n, label]) | @[*array, s]!(1) | array!(n + 1) | ret!(Nil) }
     }
   } |
 
@@ -257,7 +270,7 @@ in {
 
   // Empty arrays.
   contract clear(ret, @arrays) = {
-    match arrays { [] => ret!(Nil)  [a ...rest] => { @a!(0) | clear!(*ret, rest) } }
+    match arrays { [] => ret!(Nil)  [a ...rest] => { @a!(0) | @[a, "shapes"]!(Set()) | clear!(*ret, rest) } }
   } |
 
   // The holes [?1, …, ?n]
@@ -294,15 +307,18 @@ in {
   // the clause's variables, {NAME: [TERM, FRAME]}.  So a variable is a
   // NAME in a frame, bound or not, and bindings are undone on backtracking
   // from the trail [[NAME, FRAME], …] of the unifications that made them.
+  // A variable (NAME, Nil) is read in the frame of the term it is in; a
+  // variable (NAME, FRAME), as resolve leaves the unbound ones, in FRAME.
 
   // Term t of frame f, dereferenced: its value if it is a bound variable,
   // replied with the value's frame.
   contract walk(ret, @t, @f) = {
     match t {
-      (x, _) => for (@bindings <<- @f) {
-                  match bindings.get(x) { [u, fu] => walk!(*ret, u, fu)  _ => ret!(t, f) }
-                }
-      _      => ret!(t, f)
+      (x, Nil) => for (@bindings <<- @f) {
+                    match bindings.get(x) { [u, fu] => walk!(*ret, u, fu)  _ => ret!(t, f) }
+                  }
+      (x, g)   => walk!(*ret, (x, Nil), g)
+      _        => ret!(t, f)
     }
   } |
 
@@ -337,13 +353,14 @@ in {
   // the trail of the bindings made, which it does not undo.
   contract unify(ret, @a, @fa, @b, @fb) = {
     match [a, b] {
-      [(x, _), _] => for (@bindings <<- @fa) {
-                       match bindings.get(x) {
-                         [t, ft] => unify!(*ret, t, ft, b, fb)
-                         _       => unifyVariable!(*ret, x, fa, b, fb)
+      [(x, Nil), _] => for (@bindings <<- @fa) {
+                         match bindings.get(x) {
+                           [t, ft] => unify!(*ret, t, ft, b, fb)
+                           _       => unifyVariable!(*ret, x, fa, b, fb)
+                         }
                        }
-                     }
-      [_, (_, _)] => unify!(*ret, b, fb, a, fa)
+      [(x, g), _]   => unify!(*ret, (x, Nil), g, b, fb)
+      [_, (_, _)]   => unify!(*ret, b, fb, a, fa)
       [[_ ...xs], [_ ...ys]] =>
         if (a.length() == b.length()) unifyAll!(*ret, a, fa, b, fb, 0, [])
         else ret!(false, [])
@@ -354,13 +371,14 @@ in {
   // Unify the unbound variable x of frame fx with t in frame ft.
   contract unifyVariable(ret, @x, @fx, @t, @ft) = {
     match t {
-      (y, _) => for (@bindings <<- @ft) {
-                  match bindings.get(y) {
-                    [u, fu] => unifyVariable!(*ret, x, fx, u, fu)
-                    _       => if (x == y and fx == ft) ret!(true, []) else bind!(*ret, x, fx, t, ft)
+      (y, Nil) => for (@bindings <<- @ft) {
+                    match bindings.get(y) {
+                      [u, fu] => unifyVariable!(*ret, x, fx, u, fu)
+                      _       => if (x == y and fx == ft) ret!(true, []) else bind!(*ret, x, fx, t, ft)
+                    }
                   }
-                }
-      _      => for (@o <- occurs!?(x, fx, t, ft)) {
+      (y, g)   => unifyVariable!(*ret, x, fx, (y, Nil), g)
+      _        => for (@o <- occurs!?(x, fx, t, ft)) {
                   if (o) ret!(false, []) else bind!(*ret, x, fx, t, ft)
                 }
     }
@@ -382,12 +400,13 @@ in {
   // Whether the variable x of frame fx occurs in t in frame ft.
   contract occurs(ret, @x, @fx, @t, @ft) = {
     match t {
-      (y, _)     => for (@bindings <<- @ft) {
+      (y, Nil)   => for (@bindings <<- @ft) {
                       match bindings.get(y) {
                         [u, fu] => occurs!(*ret, x, fx, u, fu)
                         _       => ret!(x == y and fx == ft)
                       }
                     }
+      (y, g)     => occurs!(*ret, x, fx, (y, Nil), g)
       [_ ...ts]  => occursIn!(*ret, x, fx, t, ft, 0)
       _          => ret!(false)
     }
@@ -423,11 +442,31 @@ in {
   // unbound variable x is left as (x, f).
   contract resolve(ret, @t, @f) = {
     match t {
-      (x, _)    => for (@bindings <<- @f) {
+      (x, Nil)  => for (@bindings <<- @f) {
                      match bindings.get(x) { [u, fu] => resolve!(*ret, u, fu)  _ => ret!((x, f)) }
                    }
+      (x, g)    => resolve!(*ret, (x, Nil), g)
       [u ...us] => for (@v <- resolve!?(u, f) & @vs <- resolve!?(us, f)) { ret!([v] ++ vs) }
       _         => ret!(t)
+    }
+  } |
+
+  // A term in frame f with its variables replaced by their values, as
+  // resolve, and whether it has no variables left.
+  contract resolveGround(ret, @t, @f) = {
+    match t {
+      (x, Nil)       => for (@bindings <<- @f) {
+                          match bindings.get(x) { [u, fu] => resolveGround!(*ret, u, fu)  _ => ret!((x, f), false) }
+                        }
+      (x, g)         => resolveGround!(*ret, (x, Nil), g)
+      [String, a, b] => for (@u, @gu <- resolveGround!?(a, f) & @v, @gv <- resolveGround!?(b, f)) {
+                          ret!([t.nth(0), u, v], gu and gv)
+                        }
+      [String, a]    => for (@u, @gu <- resolveGround!?(a, f)) { ret!([t.nth(0), u], gu) }
+      [u ...us]      => for (@v, @gv <- resolveGround!?(u, f) & @vs, @gvs <- resolveGround!?(us, f)) {
+                          ret!([v] ++ vs, gv and gvs)
+                        }
+      _              => ret!(t, true)
     }
   } |
 
@@ -519,8 +558,9 @@ in {
   // or, with once, when a proof is observed, whichever comes first.
   contract chain(ret, @unit, rb, ab, @cb, @bound, @once, @query) = {
     new env, hyps, root, results, done, stopped, tasks, idle, pending,
-        hypotheses, locate, search, solve, replay, scan, clauses, choose, share,
-        oracleOf, attempt, solveAll, record in {
+        hypotheses, locate, search, solve, prepare, replay, scan, candidates,
+        fitting, fitScan, cursors, envScan, clauses, choose, share, oracleOf, attemptOf,
+        attempt, attemptMatched, attemptResolved, solveAll, record in {
       for (@rules <- ruleArrays!?(*rb, maxPremises)) {
         let arrays = [*ab, *env] ++ rules in {
 
@@ -583,15 +623,27 @@ in {
               for (@stop <<- stopped) {
                 if (stop) ret!(true)
                 else if (oracles == Nil) {
-                  for (@s <- shape!?(goal.nth(1), f)) { scan!(*ret, goal, f, budget, *k, rf, s, 0, 0) }
+                  for (@s, @fast <- prepare!?(goal, f)) { scan!(*ret, goal, f, budget, *k, rf, s, fast, 0, 0) }
                 }
                 else replay!(*ret, goal, f, budget, *k, rf, oracles.nth(i))
               }
             }
             else if (oracles == Nil) {
-              for (@s <- shape!?(goal.nth(1), f)) { scan!(*ret, goal, f, budget, *k, rf, s, 0, 0) }
+              for (@s, @fast <- prepare!?(goal, f)) { scan!(*ret, goal, f, budget, *k, rf, s, fast, 0, 0) }
             }
             else replay!(*ret, goal, f, budget, *k, rf, oracles.nth(i))
+          } |
+
+          // Prepare the search of goal in frame f: reply the shape of its
+          // theorem and, if its proof is a hole, [THEOREM, GROUND, HOLE,
+          // FRAME], the theorem resolved and whether it has no variables, for
+          // it to be matched with the clauses (see clauses), else Nil.
+          contract prepare(ret, @goal, @f) = {
+            for (@hole, @fh <- walk!?(goal.nth(0), f) & @g, @ground <- resolveGround!?(goal.nth(1), f)) {
+              for (@s <- shape!?(g, *noBindings)) {
+                match hole { (x, _) => ret!(s, [g, ground, x, fh])  _ => ret!(s, Nil) }
+              }
+            }
           } |
 
           // Follow an oracle: Nil, search goal; ["from", A, I], search it by
@@ -600,8 +652,8 @@ in {
           // following the oracles.
           contract replay(ret, @goal, @f, @budget, k, @rf, @oracle) = {
             match oracle {
-              Nil            => for (@s <- shape!?(goal.nth(1), f)) { scan!(*ret, goal, f, budget, *k, rf, s, 0, 0) }
-              ["from", a, i] => for (@s <- shape!?(goal.nth(1), f)) { scan!(*ret, goal, f, budget, *k, rf, s, a, i) }
+              Nil            => for (@s, @fast <- prepare!?(goal, f)) { scan!(*ret, goal, f, budget, *k, rf, s, fast, 0, 0) }
+              ["from", a, i] => for (@s, @fast <- prepare!?(goal, f)) { scan!(*ret, goal, f, budget, *k, rf, s, fast, a, i) }
               _              => {
                 match oracle {
                   [label ...os] => for (@[a, i] <- locate!?(label)) {
@@ -626,39 +678,128 @@ in {
           // Try the clauses from the i-th of the a-th array on, for a goal of
           // theorem shape s: the rules of n premises only if budget leaves
           // room for a proof of each premise, and the rules that follow have
-          // more.
-          contract scan(ret, @goal, @f, @budget, k, @rf, @s, @a, @i) = {
+          // more.  Only the clauses whose shape fits s are tried, in order.
+          contract scan(ret, @goal, @f, @budget, k, @rf, @s, @fast, @a, @i) = {
             if (a == arrays.length() or (a > 1 and budget < 1 + unit * (a - 1))) ret!(false)
             else let array = arrays.nth(a) in {
-              for (@n <<- @array) { clauses!(*ret, goal, f, budget, *k, rf, s, a, array, i, n) }
+              for (@heads <- candidates!?(array, a, s)) {
+                clauses!(*ret, goal, f, budget, *k, rf, s, fast, a, array, heads, i)
+              }
             }
           } |
 
-          contract clauses(ret, @goal, @f, @budget, k, @rf, @s, @a, @array, @i, @n) = {
-            if (i >= n) scan!(*ret, goal, f, budget, *k, rf, s, a + 1, 0)
-            else for (@c <<- @[array, i]) {
+          // The clauses of the a-th array whose shape fits s, in order, as
+          // the cursors of the buckets of the fitting shapes: the Set of
+          // [INDEX, LABEL, SHAPE, K, N] for the K-th of the N clauses of the
+          // bucket of SHAPE, the cursor of smallest index being the first
+          // of the Set.  The hypotheses have no buckets: their cursors are
+          // those of the fitting ones, [INDEX, LABEL, Nil, 0, 1].
+          contract candidates(ret, @array, @a, @s) = {
+            if (a == 1) { for (@n <<- @array) { envScan!(*ret, array, s, 0, n, Set()) } }
+            else for (@fits <- fitting!?(array, s)) { cursors!(*ret, array, fits.toList(), Set()) }
+          } |
+
+          // The shapes of an array that fit s.  Those of a shape s with no
+          // variable are the shapes like s but with variables for some of its
+          // arguments' heads, or a variable for the whole theorem.
+          contract fitting(ret, @array, @s) = {
+            for (@shapes <<- @[array, "shapes"]) {
+              match s {
+                [h, x, y, z] =>
+                  if (Set(h, x, y, z).contains("*")) fitScan!(*ret, s, shapes.toList(), 0, Set())
+                  else {
+                    let generalized = Set([h, x, y, z], [h, "*", y, z], [h, x, "*", z], [h, x, y, "*"],
+                                          [h, "*", "*", z], [h, "*", y, "*"], [h, x, "*", "*"],
+                                          [h, "*", "*", "*"], ["*", "*", "*", "*"]) in {
+                      ret!(generalized.diff(generalized.diff(shapes)))
+                    }
+                  }
+              }
+            }
+          } |
+
+          contract fitScan(ret, @s, @shapes, @i, @fits) = {
+            if (i == shapes.length()) ret!(fits)
+            else let c = shapes.nth(i) in {
               if (Set(s.nth(0), c.nth(0), "*").size() < 3 and Set(s.nth(1), c.nth(1), "*").size() < 3 and
                   Set(s.nth(2), c.nth(2), "*").size() < 3 and Set(s.nth(3), c.nth(3), "*").size() < 3) {
-                choose!(*ret, goal, f, budget, *k, rf, s, a, array, i, n)
+                fitScan!(*ret, s, shapes, i + 1, fits.add(c))
               }
-              else clauses!(*ret, goal, f, budget, *k, rf, s, a, array, i + 1, n)
+              else fitScan!(*ret, s, shapes, i + 1, fits)
+            }
+          } |
+
+          // The cursors of the first clauses of the buckets of these shapes.
+          contract cursors(ret, @array, @shapes, @heads) = {
+            match shapes {
+              [] => ret!(heads)
+              [shape ...rest] => for (@n <<- @[array, shape] & @[i, label] <<- @[array, shape, 0]) {
+                cursors!(*ret, array, rest, heads.add([i, label, shape, 0, n]))
+              }
+            }
+          } |
+
+          contract envScan(ret, @array, @s, @i, @n, @heads) = {
+            if (i == n) ret!(heads)
+            else for (@c <<- @[array, i] & @[[label, _], _] <<- @[array, i, "clause"]) {
+              if (Set(s.nth(0), c.nth(0), "*").size() < 3 and Set(s.nth(1), c.nth(1), "*").size() < 3 and
+                  Set(s.nth(2), c.nth(2), "*").size() < 3 and Set(s.nth(3), c.nth(3), "*").size() < 3) {
+                envScan!(*ret, array, s, i + 1, n, heads.add([i, label, Nil, 0, 1]))
+              }
+              else envScan!(*ret, array, s, i + 1, n, heads)
+            }
+          } |
+
+          // Try the candidate clauses of the a-th array, given by the cursors
+          // heads, but those before its i-th clause.  The resolved theorem of
+          // the goal is first matched with the head of the clause, in one
+          // step, by the matcher of its label (see the corpus): it replies
+          // the bindings of the clause's variables that make them equal, Nil
+          // if they do not unify, or "unify" if they are to be unified to
+          // know.  The clause is read only if they may unify.
+          contract clauses(ret, @goal, @f, @budget, k, @rf, @s, @fast, @a, @array, @heads, @i) = {
+            if (heads.size() == 0) scan!(*ret, goal, f, budget, *k, rf, s, fast, a + 1, 0)
+            else match heads.toList().nth(0) {
+              [n, label, shape, c, size] => new next in {
+                // The cursors past this clause.
+                if (c + 1 == size) next!(heads.delete([n, label, shape, c, size]))
+                else for (@[m, l] <<- @[array, shape, c + 1]) {
+                  next!(heads.delete([n, label, shape, c, size]).add([m, l, shape, c + 1, size]))
+                } |
+                for (@rest <- next) {
+                  if (n < i) clauses!(*ret, goal, f, budget, *k, rf, s, fast, a, array, rest, i)
+                  else match fast {
+                    Nil => choose!(*ret, goal, f, budget, *k, rf, s, fast, a, array, n, rest, "unify")
+                    [g, ground, _, _] => new m in {
+                      if (a == 1) @("match-hyp", corpusName, label)!(*m, g, *noBindings, ground)
+                      else @("match", corpusName, label)!(*m, g, *noBindings, ground) |
+                      for (@bindings <- m) {
+                        if (bindings == Nil) clauses!(*ret, goal, f, budget, *k, rf, s, fast, a, array, rest, i)
+                        else choose!(*ret, goal, f, budget, *k, rf, s, fast, a, array, n, rest, bindings)
+                      }
+                    }
+                  }
+                }
+              }
             }
           } |
 
           // Try the i-th clause of array, which fits, then the next ones
           // unless the search is stopped or they were given to another
           // worker, which a goal with budget to spare may.
-          contract choose(ret, @goal, @f, @budget, k, @rf, @s, @a, @array, @i, @n) = {
-            for (@[head, premises] <<- @[array, i, "clause"]) {
-              if (workers > 1 and budget >= 2 + 2 * unit) {
-                for (@given <- share!?(goal, f, rf, a, i + 1)) {
-                  for (@stop <- attempt!?(goal, f, budget, *k, rf, head, premises, Nil)) {
-                    if (stop or given) ret!(stop) else clauses!(*ret, goal, f, budget, *k, rf, s, a, array, i + 1, n)
+          contract choose(ret, @goal, @f, @budget, k, @rf, @s, @fast, @a, @array, @n, @rest, @bindings) = {
+            for (@[head, premises] <<- @[array, n, "clause"]) {
+              {
+                if (workers > 1 and budget >= 2 + 2 * unit) {
+                  for (@given <- share!?(goal, f, rf, a, n + 1)) {
+                    for (@stop <- attemptOf!?(goal, f, budget, *k, rf, head, premises, fast, bindings)) {
+                      if (stop or given) ret!(stop) else clauses!(*ret, goal, f, budget, *k, rf, s, fast, a, array, rest, 0)
+                    }
                   }
                 }
-              }
-              else for (@stop <- attempt!?(goal, f, budget, *k, rf, head, premises, Nil)) {
-                if (stop) ret!(true) else clauses!(*ret, goal, f, budget, *k, rf, s, a, array, i + 1, n)
+                else for (@stop <- attemptOf!?(goal, f, budget, *k, rf, head, premises, fast, bindings)) {
+                  if (stop) ret!(true) else clauses!(*ret, goal, f, budget, *k, rf, s, fast, a, array, rest, 0)
+                }
               }
             }
           } |
@@ -716,6 +857,56 @@ in {
                 }
                 else if (trail == []) ret!(false)
                 else { undo!?(trail, *clauseFrame); ret!(false) }
+              }
+            }
+          } |
+
+          // Attempt a clause for a goal: by unification, or with the bindings
+          // of its matcher (see clauses).
+          contract attemptOf(ret, @goal, @f, @budget, k, @rf, @head, @premises, @fast, @bindings) = {
+            match [bindings, fast] {
+              ["unify", Nil]          => attempt!(*ret, goal, f, budget, *k, rf, head, premises, Nil)
+              ["unify", [g, _, x, fh]] => attemptResolved!(*ret, goal, f, budget, *k, rf, head, premises, g, x, fh)
+              [_, [_, _, x, fh]]      => attemptMatched!(*ret, goal, f, budget, *k, rf, head, premises, bindings, x, fh)
+            }
+          } |
+
+          // attempt, for a goal whose proof is the hole x of frame fh and
+          // whose theorem, resolved, is g: the hole is bound to the clause's
+          // proof, and g unified with its conclusion, in fewer steps than the
+          // goal in its frame, its variables being those left unbound.
+          contract attemptResolved(ret, @goal, @f, @budget, k, @rf, @head, @premises, @g, @x, @fh) = {
+            new clauseFrame, proven in {
+              clauseFrame!({}) |
+              contract proven(r, @cost) = {
+                if (cb == Nil) k!(*r, cost + unit)
+                else for (@kept <- @cb!?(goal, f)) { if (kept) k!(*r, cost + unit) else r!(false) }
+              } |
+              for (_, _ <- bind!?(x, fh, head.nth(0), *clauseFrame)) {
+                for (@ok, @trail <- unify!?(g, *noBindings, head.nth(1), *clauseFrame)) {
+                  if (ok) for (@stop <- solveAll!?(premises, 0, *clauseFrame, budget - 1, 0, *proven, rf, Nil)) {
+                    undo!?([[x, fh]] ++ trail, *clauseFrame); ret!(stop)
+                  }
+                  else { undo!?([[x, fh]] ++ trail, *clauseFrame); ret!(false) }
+                }
+              }
+            }
+          } |
+
+          // attempt, for a clause whose head matched the goal's theorem with
+          // these bindings: they make the clause's frame, and the goal's
+          // hole, the variable x of frame fh, is bound to the clause's proof.
+          contract attemptMatched(ret, @goal, @f, @budget, k, @rf, @head, @premises, @bindings, @x, @fh) = {
+            new clauseFrame, proven in {
+              clauseFrame!(bindings) |
+              contract proven(r, @cost) = {
+                if (cb == Nil) k!(*r, cost + unit)
+                else for (@kept <- @cb!?(goal, f)) { if (kept) k!(*r, cost + unit) else r!(false) }
+              } |
+              for (_, _ <- bind!?(x, fh, head.nth(0), *clauseFrame)) {
+                for (@stop <- solveAll!?(premises, 0, *clauseFrame, budget - 1, 0, *proven, rf, Nil)) {
+                  undo!?([[x, fh]], *clauseFrame); ret!(stop)
+                }
               }
             }
           } |
@@ -944,7 +1135,7 @@ in {
   ] in {
     // Loop over all assertions of the corpus, then log the content of pc-rb
     // and pc-ab.
-    ab!(0) | labels!(0) | noBindings!({}) |
+    ab!(0) | @[*ab, "shapes"]!(Set()) | labels!(0) | noBindings!({}) |
     for (@rules <- ruleArrays!?(*rb, maxPremises)) {
       clear!?(rules);
       for (@passed <- runTests!?(tests)) {
