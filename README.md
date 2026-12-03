@@ -17,12 +17,17 @@ the theorems before it.
 
 - `./run-local.sh pc-xp-parallel.rho` runs a program with `rholang-cli`, the
   interpreter of the F1R3FLY node, without a node. Its first run builds
-  `rholang-cli`, which needs Rust and protoc.
+  `rholang-cli`, which needs Rust and protoc, with two patches:
+  `rholang-cli-threads.patch` lets it use more threads, and
+  `rspace-standalone.patch` stops it from recording what only a node needs
+  (the deploy trace, and channels once empty), without which its memory
+  grows by about 20 GB an hour of searching.
 - `./run-rho.sh pc-xp-parallel.rho` runs it on a throwaway F1R3FLY node in
   Docker.
 - `./search-theorems.sh` searches each theorem in a run of its own, several at
   a time, and `./report.sh` summarizes the outcomes.
 - On GitHub Actions, the **pc-xp** workflow (Actions tab, Run workflow)
-  splits the theorems across 20 machines with 4 cores each. Its results are a
+  splits the theorems across 20 machines with 4 cores each, two searches at a
+  time on each, as memory runs out before the cores. Its results are a
   table in the run's summary and the `pc-xp-results` artifact, which holds
   the output of every search.

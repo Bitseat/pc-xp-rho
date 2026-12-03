@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bin/rholang-cli
-          key: rholang-cli-${{ hashFiles('run-local.sh', 'rholang-cli-threads.patch') }}
+          key: rholang-cli-${{ hashFiles('run-local.sh', '*.patch') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
@@ -61,6 +61,8 @@ jobs:
           UP_TO: ${{ inputs.up_to }}
           WORKERS: ${{ inputs.workers }}
           SHARD: ${{ matrix.shard }}
+          # Two searches at a time: memory (16 GB) runs out before the cores.
+          PARALLEL: 2
           OUT: results
         run: |
           chmod +x bin/rholang-cli

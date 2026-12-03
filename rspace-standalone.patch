@@ -1,0 +1,164 @@
+diff --git a/rspace++/src/rspace/hot_store.rs b/rspace++/src/rspace/hot_store.rs
+index ba5be5a..560bf91 100644
+--- a/rspace++/src/rspace/hot_store.rs
++++ b/rspace++/src/rspace/hot_store.rs
+@@ -42,6 +42,18 @@ use crate::rspace::metrics_constants::{
+ };
+ 
+ const MAX_HISTORY_STORE_CACHE_ENTRIES: usize = 512;
++
++// RSPACE_STANDALONE set (by run-local.sh): the tuplespace is used without
++// checkpoints, as rholang-cli does, so it neither records the deploy trace
++// (see trace_log.rs), which only checkpoints read, nor keeps a channel once
++// it holds nothing and the history holds nothing for it either: an absent
++// entry reads the same, from history.  Otherwise a program grows the memory
++// with every message it sends and every channel it creates, for as long as
++// it runs.
++pub fn standalone() -> bool {
++    static STANDALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *STANDALONE.get_or_init(|| std::env::var_os("RSPACE_STANDALONE").is_some())
++}
+ const MAX_HISTORY_STORE_CACHE_CONT_ITEMS: usize = 8192;
+ const MAX_HISTORY_STORE_CACHE_DATA_ITEMS: usize = 8192;
+ const MAX_HISTORY_STORE_CACHE_JOIN_ITEMS: usize = 8192;
+@@ -486,8 +498,10 @@ where
+                     .increment(1);
+                 let from_history: Vec<Arc<WaitingContinuation<P, K>>> =
+                     self.get_cont_from_history_store(channels);
+-                self.continuations
+-                    .insert(channels_vec, from_history.clone());
++                if !(standalone() && from_history.is_empty()) {
++                    self.continuations
++                        .insert(channels_vec, from_history.clone());
++                }
+                 let mut result = Vec::with_capacity(from_history.len() + 1);
+                 result.push(inst);
+                 result.extend(from_history);
+@@ -498,8 +512,10 @@ where
+                     .increment(1);
+                 let from_history: Vec<Arc<WaitingContinuation<P, K>>> =
+                     self.get_cont_from_history_store(channels);
+-                self.continuations
+-                    .insert(channels_vec, from_history.clone());
++                if !(standalone() && from_history.is_empty()) {
++                    self.continuations
++                        .insert(channels_vec, from_history.clone());
++                }
+                 from_history
+             }
+         }
+@@ -562,6 +578,12 @@ where
+                         None
+                     } else {
+                         existing.remove(removed_index as usize);
++                        if standalone()
++                            && existing.is_empty()
++                            && self.get_cont_from_history_store(channels).is_empty()
++                        {
++                            map.remove(&channels_vec);
++                        }
+                         Some(())
+                     }
+                 }
+@@ -596,7 +618,9 @@ where
+             metrics::counter!(HOT_STORE_GET_DATA_HISTORY_FILL_METRIC, "source" => RSPACE_METRICS_SOURCE)
+                 .increment(1);
+             let data = self.get_data_from_history_store(channel);
+-            self.data.insert(channel.clone(), data.clone());
++            if !(standalone() && data.is_empty()) {
++                self.data.insert(channel.clone(), data.clone());
++            }
+             data
+         }
+     }
+@@ -642,6 +666,12 @@ where
+                         )))
+                     } else {
+                         existing.remove(index as usize);
++                        if standalone()
++                            && existing.is_empty()
++                            && self.get_data_from_history_store(channel).is_empty()
++                        {
++                            map.remove(channel);
++                        }
+                         Ok(())
+                     }
+                 }
+@@ -685,7 +715,9 @@ where
+                 metrics::counter!(HOT_STORE_GET_JOINS_HISTORY_FILL_METRIC, "source" => RSPACE_METRICS_SOURCE)
+                     .increment(1);
+                 let from_history = self.get_joins_from_history_store(channel);
+-                self.joins.insert(channel.clone(), from_history.clone());
++                if !(standalone() && from_history.is_empty()) {
++                    self.joins.insert(channel.clone(), from_history.clone());
++                }
+                 let mut result = Vec::new();
+                 if let Some(installed) = installed_joins {
+                     result.extend(installed);
+@@ -752,7 +784,9 @@ where
+         if !do_remove {
+             if !has_join_in_state {
+                 let joins_in_history = self.get_joins_from_history_store(channel);
+-                self.joins.insert(channel.clone(), joins_in_history);
++                if !(standalone() && joins_in_history.is_empty()) {
++                    self.joins.insert(channel.clone(), joins_in_history);
++                }
+             }
+             Some(())
+         } else {
+@@ -764,6 +798,12 @@ where
+                         } else {
+                             warn!("Join not found when removing join");
+                         }
++                        if standalone()
++                            && existing.is_empty()
++                            && self.get_joins_from_history_store(channel).is_empty()
++                        {
++                            map.remove(channel);
++                        }
+                         Some(())
+                     }
+                     None => {
+diff --git a/rspace++/src/rspace/rspace/trace_log.rs b/rspace++/src/rspace/rspace/trace_log.rs
+index 7413625..caa8774 100644
+--- a/rspace++/src/rspace/rspace/trace_log.rs
++++ b/rspace++/src/rspace/rspace/trace_log.rs
+@@ -11,6 +11,8 @@ use crate::rspace::metrics_constants::RSPACE_METRICS_SOURCE;
+ use crate::rspace::striped_locks;
+ use crate::rspace::trace::event::{COMM, Consume, Event, IOEvent, Produce};
+ 
++use crate::rspace::hot_store::standalone;
++
+ impl<C, P, A, K> RSpace<C, P, A, K>
+ where
+     C: Clone + Debug + Default + Serialize + Hash + Ord + Eq + 'static + Sync + Send,
+@@ -108,6 +110,9 @@ where
+     }
+ 
+     pub(super) fn log_comm(&self, comm: COMM, comm_metric_label: &'static str) {
++        if standalone() {
++            return;
++        }
+         // Increment counter FIRST (matching Scala) using constants to avoid
+         // memory leaks. The label is CONSUME_COMM_LABEL or PRODUCE_COMM_LABEL.
+         metrics::counter!(comm_metric_label, "source" => RSPACE_METRICS_SOURCE).increment(1);
+@@ -120,6 +125,9 @@ where
+     }
+ 
+     pub(super) fn log_consume(&self, consume_ref: &Consume) {
++        if standalone() {
++            return;
++        }
+         self.event_log
+             .lock()
+             .expect("event log lock")
+@@ -127,6 +135,9 @@ where
+     }
+ 
+     pub(super) fn log_produce(&self, produce_ref: &Produce, persist: bool) {
++        if standalone() {
++            return;
++        }
+         self.event_log
+             .lock()
+             .expect("event log lock")

@@ -10,9 +10,12 @@
 # The first run builds rholang-cli from github.com/F1R3FLY-io/f1r3node-rust
 # (the version of the node run-rho.sh runs, 0.4.46) in ~/.cache/f1r3node-rust,
 # or F1R3NODE_SRC, at low priority, in about 10 minutes: Rust from rustup and
-# protoc are needed.  rholang-cli-threads.patch lets it run on more threads.
-# RHOLANG_CLI names a rholang-cli built elsewhere (without the patch, it runs
-# on one thread).
+# protoc are needed.  Two patches adapt it: rholang-cli-threads.patch lets it
+# run on more threads, and rspace-standalone.patch keeps its memory from
+# growing with every message, by not recording what only a node needs (the
+# deploy trace, and channels once empty).  RHOLANG_CLI names a rholang-cli
+# built elsewhere (without the patches, it runs on one thread, and its memory
+# grows by about 20 GB an hour of searching).
 #
 # A program runs until it has nothing left to do, without a phlo limit, so
 # pc-xp.rho runs without pausing.  The interpreter runs on THREADS threads,
@@ -37,6 +40,10 @@ if [ -z "${RHOLANG_CLI:-}" ]; then
   fi
   if ! grep -q RHOLANG_THREADS "$src/rholang/src/rholang_cli.rs"; then
     git -C "$src" apply "$here/rholang-cli-threads.patch"
+    rm -f "$cli"
+  fi
+  if ! grep -q RSPACE_STANDALONE "$src/rspace++/src/rspace/hot_store.rs"; then
+    git -C "$src" apply "$here/rspace-standalone.patch"
     rm -f "$cli"
   fi
   if [ ! -x "$cli" ]; then
@@ -73,7 +80,7 @@ next() {
   start=$(date +%s)
 }
 next
-RHOLANG_THREADS=${THREADS:-1} nice -n "${NICE:-10}" "$cli" --quiet --data-dir "$work/data" --map-size 17179869184 "$@" 2>&1 |
+RSPACE_STANDALONE=1 RHOLANG_THREADS=${THREADS:-1} nice -n "${NICE:-10}" "$cli" --quiet --data-dir "$work/data" --map-size 17179869184 "$@" 2>&1 |
 while IFS= read -r line; do
   case $line in
     'This is taking a long time.'*) ;;
