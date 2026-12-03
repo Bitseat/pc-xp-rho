@@ -11,17 +11,22 @@ the theorems before it.
 - `pc-xp-parallel.rho`: an optimized version whose workers search
   concurrently. With one worker it finds the same proofs as PeTTa.
 - `propositional-calculus*.rho`: the corpus, generated from the `.metta`
-  files by `metta-corpus-to-rho.py`.
+  files by `metta-corpus-to-rho.py`. Each assertion comes with its
+  matcher: its conclusion compiled into Rholang patterns, as PeTTa compiles
+  MeTTa into Prolog, so that `pc-xp-parallel.rho` matches a goal with it in
+  one step of the interpreter instead of unifying them symbol by symbol.
 
 ## Running
 
 - `./run-local.sh pc-xp-parallel.rho` runs a program with `rholang-cli`, the
   interpreter of the F1R3FLY node, without a node. Its first run builds
-  `rholang-cli`, which needs Rust and protoc, with two patches:
-  `rholang-cli-threads.patch` lets it use more threads, and
+  `rholang-cli`, which needs Rust and protoc, with three patches:
+  `rholang-cli-threads.patch` lets it use more threads,
   `rspace-standalone.patch` stops it from recording what only a node needs
   (the deploy trace, and channels once empty), without which its memory
-  grows by about 20 GB an hour of searching.
+  grows by about 20 GB an hour of searching, and
+  `rholang-cli-mimalloc.patch` gives it a faster allocator. It is built
+  with link-time optimization.
 - `./run-rho.sh pc-xp-parallel.rho` runs it on a throwaway F1R3FLY node in
   Docker.
 - `./search-theorems.sh` searches each theorem in a run of its own, several at

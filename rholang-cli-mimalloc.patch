@@ -1,0 +1,24 @@
+--- a/rholang/Cargo.toml
++++ b/rholang/Cargo.toml
+@@ -19,6 +19,7 @@
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [dependencies]
++mimalloc = { version = "0.1", default-features = false }
+ crypto = { path = "../crypto" }
+ models = { path = "../models" }
+ rho-pure-eval = { path = "../rho-pure-eval" }
+--- a/rholang/src/rholang_cli.rs
++++ b/rholang/src/rholang_cli.rs
+@@ -6,6 +6,11 @@
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use clap::Parser;
++
++// A faster allocator than the system's: the interpreter allocates and frees
++// terms at every step.
++#[global_allocator]
++static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ use models::rhoapi::{BindPattern, ListParWithRandom, Par, TaggedContinuation};
+ use rholang::rust::interpreter::compiler::compiler::Compiler;
+ use rholang::rust::interpreter::errors::InterpreterError;

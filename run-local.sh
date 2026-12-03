@@ -9,11 +9,13 @@
 #
 # The first run builds rholang-cli from github.com/F1R3FLY-io/f1r3node-rust
 # (the version of the node run-rho.sh runs, 0.4.46) in ~/.cache/f1r3node-rust,
-# or F1R3NODE_SRC, at low priority, in about 10 minutes: Rust from rustup and
-# protoc are needed.  Two patches adapt it: rholang-cli-threads.patch lets it
-# run on more threads, and rspace-standalone.patch keeps its memory from
+# or F1R3NODE_SRC, at low priority, in about 25 minutes: Rust from rustup and
+# protoc are needed.  Three patches adapt it: rholang-cli-threads.patch lets
+# it run on more threads, rspace-standalone.patch keeps its memory from
 # growing with every message, by not recording what only a node needs (the
-# deploy trace, and channels once empty).  RHOLANG_CLI names a rholang-cli
+# deploy trace, and channels once empty), and rholang-cli-mimalloc.patch
+# gives it a faster allocator.  It is built with link-time optimization, for
+# about 20% more speed with the allocator.  RHOLANG_CLI names a rholang-cli
 # built elsewhere (without the patches, it runs on one thread, and its memory
 # grows by about 20 GB an hour of searching).
 #
@@ -46,9 +48,14 @@ if [ -z "${RHOLANG_CLI:-}" ]; then
     git -C "$src" apply "$here/rspace-standalone.patch"
     rm -f "$cli"
   fi
+  if ! grep -q mimalloc "$src/rholang/src/rholang_cli.rs"; then
+    git -C "$src" apply "$here/rholang-cli-mimalloc.patch"
+    rm -f "$cli"
+  fi
   if [ ! -x "$cli" ]; then
     echo "building rholang-cli in $src, once, which takes a while"
     (cd "$src" && PROTOC=${PROTOC:-$(command -v protoc)} \
+       CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
        nice -n 19 cargo build --release -p rholang --bin rholang-cli)
   fi
 fi
