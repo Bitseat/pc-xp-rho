@@ -20,15 +20,23 @@ space into Prolog clauses, so that matching a term with it takes one step of
 the interpreter instead of one per symbol.  The greek letters are the
 variables of the conclusion, the other symbols constants:
 
-    @("match", CORPUS, LABEL)!(ret, TERM, FRAME, GROUND)
+    @("match", CORPUS, LABEL)!(ret, TERM, FRAME, GROUND, LINEAR)
 
-replies the bindings {GREEK: [SUBTERM, FRAME], ...} that make the conclusion
-equal to TERM; Nil if no substitution of the variables of both can make them
-equal; else "unify": then TERM, whose variables are tuples (NAME, FRAME), may
-unify with the conclusion, which the matcher does not decide.  GROUND tells
-whether TERM has no variables.  A variable of the conclusion that occurs
-twice is matched with subterms of TERM that may unify only if their root
-symbols do.
+replies the bindings {(GREEK, Nil): [SUBTERM, FRAME], ...} that make the
+conclusion equal to TERM; Nil if no substitution of the variables of both can
+make them equal; else "unify": then TERM, whose variables are tuples (NAME,
+FRAME), may unify with the conclusion, which the matcher does not decide.
+GROUND tells whether TERM has no variables, LINEAR whether none of them
+occurs twice.  A variable of the conclusion that occurs twice is matched
+with subterms of TERM that may unify only if their root symbols do.
+
+A matcher that finds variables of TERM where the conclusion has symbols
+hands TERM, if LINEAR, to the two-way matcher of the conclusion, on
+@("match2", CORPUS, LABEL): it also binds the variables of TERM found in
+place of the arguments of the conclusion, or of the whole conclusion, and
+replies [BINDINGS, ENTRIES], ENTRIES being ((NAME, FRAME), [SUBTERM, FRAME])
+for each of them; else "unify".  As none of them occurs twice, binding them
+cannot make a cycle.
 
 The hypotheses of a theorem, which have no variables, have matchers too, on
 @("match-hyp", CORPUS, LABEL) for the label of the hypothesis in the
@@ -36,6 +44,7 @@ proof's λ: they reply {} if TERM equals the hypothesis, else "unify" if
 TERM may unify with it, else Nil.
 """
 
+import itertools
 import re
 import sys
 from pathlib import Path
@@ -105,7 +114,7 @@ def matcher(corpus, record):
         return inner if operator else f"({inner} \\/ (_, _))"
 
     cases = [f"{strict(conclusion)} => "]
-    bindings = "{" + ", ".join(f"{rho(g)}: [{v}, fr]" for g, v in first.items()) + "}"
+    bindings = "{" + ", ".join(f"({rho(g)}, Nil): [{v}, fr]" for g, v in first.items()) + "}"
     if equal:
         # Whether the subterms of each pair have the same root symbol, or
         # one is a variable.
@@ -124,10 +133,70 @@ def matcher(corpus, record):
     else:
         cases[0] += f"ret!({bindings})"
     if conclusion not in GREEKS:
-        cases.append(f'{relaxed(conclusion)} => ret!("unify")')
+        cases.append(f'{relaxed(conclusion)} => if (linear) '
+                     f'@("match2", "{corpus}", {rho(label)})!(*ret, g, fr, ground, linear) '
+                     f'else ret!("unify")')
         cases.append("_ => ret!(Nil)")
-    return (f'contract @("match", "{corpus}", {rho(label)})(ret, @g, @fr, @ground) = '
+    return (f'contract @("match", "{corpus}", {rho(label)})(ret, @g, @fr, @ground, @linear) = '
             f'{{ match g {{ {"  ".join(cases)} }} }}')
+
+
+def two_way_matcher(corpus, record):
+    """The two-way matcher of the conclusion of an assertion, for TERM with
+    variables, none twice: it matches the arguments of the conclusion's
+    operator either with subterms of TERM, as the matcher, or, those that
+    are not variables of the conclusion, with variables of TERM; or the
+    whole conclusion with TERM, if TERM is a variable.  It replies
+    [BINDINGS, ENTRIES], the bindings of the variables of the conclusion and
+    the bindings of the variables of TERM ((NAME, FRAME), [SUBTERM, FRAME]),
+    that make them equal; else "unify".  Matching deeper variables of TERM
+    would take a case for each combination of their places, so they are
+    left to unification."""
+    label, statement = record[1], record[-1]
+    if isinstance(statement, list) and statement[:1] == ["->"]:
+        conclusion = statement[-1]
+    else:
+        conclusion = statement
+    if not isinstance(conclusion, list):
+        return []
+    operator, arguments = conclusion[0], conclusion[1:]
+
+    def term(t):
+        # A subterm of the conclusion, its variables those of FRAME.
+        if isinstance(t, list):
+            return "[" + ", ".join(map(term, t)) + "]"
+        return f"({rho(t)}, Nil)" if t in GREEKS else rho(t)
+
+    cases = [f"(_, _) => ret!([{{}}, [(g, [{term(conclusion)}, fr])]])"]
+    structural = [i for i, a in enumerate(arguments) if a not in GREEKS]
+    for n in range(1, len(structural) + 1):
+        for variables in itertools.combinations(structural, n):
+            first, equal = {}, []
+
+            def strict(t):
+                if isinstance(t, list):
+                    return "[" + ", ".join(map(strict, t)) + "]"
+                if t not in GREEKS:
+                    return rho(t)
+                variable = f"v{len(first) + len(equal)}"
+                if t in first:
+                    equal.append(f"{first[t]} == {variable}")
+                else:
+                    first[t] = variable
+                return variable
+
+            patterns = [f"(w{i}, u{i})" if i in variables else strict(a)
+                        for i, a in enumerate(arguments)]
+            bindings = "{" + ", ".join(f"({rho(g)}, Nil): [{v}, fr]" for g, v in first.items()) + "}"
+            entries = "[" + ", ".join(f"((w{i}, u{i}), [{term(arguments[i])}, fr])"
+                                      for i in variables) + "]"
+            reply = f"ret!([{bindings}, {entries}])"
+            if equal:
+                reply = f'if ({" and ".join(equal)}) {reply} else ret!("unify")'
+            cases.append(f'[{", ".join([rho(operator)] + patterns)}] => {reply}')
+    cases.append('_ => ret!("unify")')
+    return [f'contract @("match2", "{corpus}", {rho(label)})(ret, @g, @fr, @ground, @linear) = '
+            f'{{ match g {{ {"  ".join(cases)} }} }}']
 
 
 def hypothesis_matchers(corpus, record):
@@ -147,7 +216,7 @@ def hypothesis_matchers(corpus, record):
             inner = rho(term)
         return inner if operator else f"({inner} \\/ (_, _))"
 
-    return [f'contract @("match-hyp", "{corpus}", {rho(label)})(ret, @g, @fr, @ground) = '
+    return [f'contract @("match-hyp", "{corpus}", {rho(label)})(ret, @g, @fr, @ground, @linear) = '
             f'{{ match g {{ {rho(h)} => ret!({{}})  {relaxed(h)} => ret!("unify")  _ => ret!(Nil) }} }}'
             for label, h in zip(proof[1:-1], statement[1:-1])]
 
@@ -171,6 +240,7 @@ def main(source):
         f'// ("MkAxiom", LABEL, AXIOM) or ("MkTheorem", LABEL, PROOF, THEOREM),\n'
         f'// and on the same line its matchers (see {Path(__file__).name}).\n'
         + " |\n".join(" | ".join([f'@("{name}", {i})!({entries[i][0]})', matcher(name, entries[i][1])]
+                                  + two_way_matcher(name, entries[i][1])
                                   + hypothesis_matchers(name, entries[i][1]))
                       for i in range(len(entries)))
         + "\n",

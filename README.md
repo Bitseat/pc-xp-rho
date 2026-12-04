@@ -12,9 +12,10 @@ the theorems before it.
   concurrently. With one worker it finds the same proofs as PeTTa.
 - `propositional-calculus*.rho`: the corpus, generated from the `.metta`
   files by `metta-corpus-to-rho.py`. Each assertion comes with its
-  matcher: its conclusion compiled into Rholang patterns, as PeTTa compiles
+  matchers: its conclusion compiled into Rholang patterns, as PeTTa compiles
   MeTTa into Prolog, so that `pc-xp-parallel.rho` matches a goal with it in
-  one step of the interpreter instead of unifying them symbol by symbol.
+  one step of the interpreter instead of unifying them symbol by symbol,
+  both ways when the goal has variables.
 
 ## Running
 
